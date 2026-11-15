@@ -10,6 +10,10 @@ Le pont interroge le cloud Aquarea Smart Cloud, publie l'état de la pompe à ch
 
 ## Ce que vous obtenez
 
+![Tableau de bord Gladys avec les cartes de la pompe à chaleur](docs/images/gladys-dashboard.png)
+
+*Un tableau de bord Gladys construit à partir des topics du pont (les libellés sont ceux que vous donnez à vos fonctionnalités).*
+
 - Lecture : température extérieure, pression d'eau, températures et consignes du chauffage et du ballon, états marche/arrêt, mode, préréglages Eco/Confort, mode silencieux, turbo, vacances, forçages, dégivrage, erreurs, énergie (jour / mois / 12 mois, avec coût).
 - Pilotage (depuis Gladys) : marche/arrêt du chauffage, marche/arrêt du ballon, consigne du chauffage, consigne du ballon, préréglage Eco, préréglage Confort.
 - Sécurité : le pilotage est **désactivé par défaut** (les commandes sont seulement journalisées), les consignes sont bornées, une consigne est refusée si l'appareil concerné est éteint, les messages MQTT conservés (retain) sont ignorés, et une commande n'est jamais rejouée.

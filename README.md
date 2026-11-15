@@ -10,6 +10,10 @@ The bridge polls the Aquarea Smart Cloud, publishes the heat pump state on MQTT 
 
 ## What you get
 
+![Gladys dashboard showing the heat pump cards](docs/images/gladys-dashboard.png)
+
+*A Gladys dashboard built from the bridge's topics (labels are in French here: you name the features yourself).*
+
 - Read: outdoor temperature, water pressure, heating and hot-water-tank temperatures and setpoints, on/off states, mode, eco/comfort presets, quiet mode, turbo, holiday, forced modes, defrost, errors, and energy (day / month / 12 months, with cost).
 - Control (from Gladys): heating on/off, tank on/off, heating setpoint, tank setpoint, Eco preset, Comfort preset.
 - Safety: control is **off by default** (commands are only logged), setpoints are bounded, a setpoint is refused when the matching unit is off, retained MQTT messages are ignored, and a command is never replayed.
