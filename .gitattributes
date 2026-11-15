@@ -1,0 +1,2 @@
+# Keep Linux line endings for every text file (important for Docker), whatever the OS.
+* text=auto eol=lf

@@ -1,0 +1,3 @@
+aioaquarea-ng>=1.6.0,<2.0
+aiohttp>=3.10.0
+paho-mqtt>=1.6.1,<2.0.0

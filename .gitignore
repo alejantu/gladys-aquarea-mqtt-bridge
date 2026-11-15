@@ -1,0 +1,19 @@
+# Secrets and local configuration: never commit these
+.env
+*.env
+!.env.example
+docker-compose.override.yml
+refresh_token
+mfa_code
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Local data and backups
+data/
+*.bak
+*.orig

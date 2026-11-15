@@ -1,0 +1,17 @@
+# Example only: adapt it, and keep your real values in a `.env` file (never committed).
+# This assumes an MQTT broker already reachable by both Gladys and the bridge.
+services:
+  aquarea-mqtt-bridge:
+    build: .
+    container_name: aquarea-mqtt-bridge
+    restart: unless-stopped
+    env_file: .env
+    # Host networking lets the container use the machine's IPv6 address, which Panasonic
+    # sometimes requires. With it, MQTT_HOST is usually 127.0.0.1.
+    network_mode: host
+    volumes:
+      # Keeps the Panasonic refresh token: the confirmation code is only asked once.
+      - aquarea-bridge-data:/data
+
+volumes:
+  aquarea-bridge-data:
