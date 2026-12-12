@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.0 – 2026-12-12
+
+- New topics `energy_hour/…`: consumption (kWh) and cost of the last **completed** hour, with heating, tank and cooling apart (`heat`, `cool`, `tank`, `total`, `heat_cost`, `cool_cost`, `tank_cost`, `total_cost`, `period`). Published about 5 minutes after each full hour and **not retained**: a retained value replayed by the broker would be recorded a second time by Gladys. The costs follow `AQUAREA_COST_DIVISOR`. Meant for bar charts by hour, day or month that **sum** these values (the cumulative `energy_day/…` values can only be charted with the `max` function). If the Panasonic cloud has no data yet for the hour, the bridge tries again at the next reading.
+- New `AQUAREA_HOURLY_ENERGY` option (default `true`; `false` disables the new topics) and `AQUAREA_HOUR_STATE_FILE` (default `/data/last_hour`, in the volume of the token): the last hour published is kept there so that a restart never publishes the same hour twice. Existing topics are unchanged.
+- Limitation: an hour is lost if the bridge, the broker or Gladys is down when it is published; the sums are then lower for that hour.
+
+## 2.1.0 – 2026-12-12
+
+- New `AQUAREA_COST_DIVISOR` option (default `1`: nothing changes). Costs come from the Panasonic cloud in the unit of the tariff typed in the app; with a tariff in cents, `AQUAREA_COST_DIVISOR=100` publishes francs / euros, keeping 4 decimals so that the decimals of the cents are not lost. Applies to the day, month, 12-month, previous-month and monthly-history costs. kWh and the tariff topics are not converted.
+
 ## 2.0.0 – 2026-11-15
 
 **Breaking:** code, logs, command names and MQTT topic names are now in English (see the README, "Upgrading from 1.x"). Command names in `GLADYS_COMMAND_FEATURES` changed (`heating_on`, `tank_on`, `heating_setpoint`, `tank_setpoint`, `preset_eco`, `preset_comfort`). Result values of `last_command` are English too.

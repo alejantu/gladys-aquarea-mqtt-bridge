@@ -14,7 +14,7 @@ Safety: as long as AQUAREA_CONTROL_ENABLED is not "true", NO command is sent
 to the heat pump; commands are only logged (simulation mode).
 """
 
-__version__ = "2.0.0"
+__version__ = "2.2.0"
 # History:
 #   1.0.0  Control (heating / tank on-off, setpoints), real states read from the raw JSON,
 #          simulation mode by default. Topics of the earlier read-only version unchanged.
@@ -48,11 +48,19 @@ __version__ = "2.0.0"
 #   2.0.0  BREAKING: code, logs and MQTT topic names translated to English (see the README
 #          for the old -> new topic table). Command names in GLADYS_COMMAND_FEATURES changed.
 #          New option AQUAREA_LANGUAGE (en | fr) for the few texts shown in dashboards.
+#   2.1.0  New option AQUAREA_COST_DIVISOR (default 1 = unchanged): divides the costs published
+#          by the bridge, e.g. 100 to turn the cents of the Panasonic app into francs/euros.
+#   2.2.0  Consumption and cost of the last completed hour (heating and tank separately) on
+#          `<prefix>/<id>/energy_hour/*`, published a few minutes after each full hour and NOT
+#          retained (a retained value replayed by the broker would be recorded again by Gladys).
+#          For hourly / daily / monthly bar charts that sum these values. Option
+#          AQUAREA_HOURLY_ENERGY (default true). Existing topics unchanged.
 
 import asyncio
 import datetime as dt
 import json
 import logging
+import math
 import os
 import signal
 import socket
@@ -129,6 +137,25 @@ def _bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _positive_float(value: str | None, name: str, default: float) -> float:
+    """Strictly positive number read from an environment variable (empty = default)."""
+    if value is None or not value.strip():
+        return default
+    try:
+        number = float(value.replace(",", "."))
+    except ValueError:
+        raise ValueError(f"{name}: invalid number {value!r}") from None
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{name}: must be a number greater than 0 (got {value!r})")
+    return number
+
+
+def cost_decimals(divisor: float) -> int:
+    """Decimals kept for a cost: 2, plus the digits gained by the division (100 -> 4),
+    so that the cents' decimals of the Panasonic app are not lost when costs are in francs."""
+    return 2 + max(0, math.ceil(math.log10(divisor)))
+
+
 def _opt_int(value: str | None) -> Optional[int]:
     if value is None or not value.strip():
         return None
@@ -167,6 +194,7 @@ class Config:
     prefix: str = "aquarea"
     poll_interval: int = 60
     language: str = "en"  # language of the texts shown in dashboards: en | fr
+    cost_divisor: float = 1.0  # costs are divided by this number (100: cents -> francs / euros)
     # --- control ---
     control_enabled: bool = False
     control_allowed: tuple = ALL_COMMANDS
@@ -189,6 +217,8 @@ class Config:
     token_retry_delay: float = 30.0  # "token not recognised yet": quick retry
     token_retry_max: int = 3  # then the normal pause
     extras_every_seconds: float = 3600.0  # energy, configuration, weekly timer
+    hourly_energy: bool = True  # publish the last completed hour on <prefix>/<id>/energy_hour/*
+    hour_state_file: str = "/data/last_hour"  # last hour published (survives a restart: no duplicate)
 
     @property
     def energy_every_n_polls(self) -> int:
@@ -216,6 +246,7 @@ class Config:
             prefix=e("MQTT_TOPIC_PREFIX", "aquarea"),
             poll_interval=int(e("POLL_INTERVAL_SECONDS", "60")),
             language=language,
+            cost_divisor=_positive_float(e("AQUAREA_COST_DIVISOR"), "AQUAREA_COST_DIVISOR", 1.0),
             control_enabled=_bool(e("AQUAREA_CONTROL_ENABLED"), False),
             control_allowed=allowed,
             command_device_id=e("GLADYS_COMMAND_DEVICE_ID", "").strip(),
@@ -235,6 +266,8 @@ class Config:
             ip_family=e("AQUAREA_IP_FAMILY", "prefer6").strip().lower(),
             token_retry_delay=float(e("AQUAREA_TOKEN_RETRY_SECONDS", "30")),
             extras_every_seconds=float(e("AQUAREA_EXTRAS_EVERY_SECONDS", "3600")),
+            hourly_energy=_bool(e("AQUAREA_HOURLY_ENERGY"), True),
+            hour_state_file=e("AQUAREA_HOUR_STATE_FILE", "/data/last_hour"),
         )
 
 
@@ -652,9 +685,10 @@ def publish_device_state(mqtt_client, prefix: str, device_id: str, payload: dict
 ENERGY_KINDS = ("heat", "cool", "tank")
 
 
-def summarize_buckets(buckets) -> dict:
+def summarize_buckets(buckets, cost_divisor: float = 1.0) -> dict:
     """Sum of the consumption (kWh) and cost of a list of hourly / daily / monthly buckets.
-    Future buckets are zero: adding them changes nothing."""
+    Future buckets are zero: adding them changes nothing. The cost is divided by `cost_divisor`
+    (AQUAREA_COST_DIVISOR) and keeps `cost_decimals` decimals."""
     kwh = {kind: 0.0 for kind in ENERGY_KINDS}
     cost = 0.0
     for b in buckets or []:
@@ -664,7 +698,7 @@ def summarize_buckets(buckets) -> dict:
         cost += (b.heat_cost or 0) + (b.cool_cost or 0) + (b.tank_cost or 0)
     out = {kind: round(value, 2) for kind, value in kwh.items()}
     out["total"] = round(sum(kwh.values()), 2)
-    out["total_cost"] = round(cost, 2)
+    out["total_cost"] = round(cost / cost_divisor, cost_decimals(cost_divisor))
     return out
 
 
@@ -685,9 +719,12 @@ def local_tz():
     return dt.timezone.utc
 
 
-async def publish_energy(mqtt_client, prefix: str, client: Client, device, device_id: str, now=None) -> None:
+async def publish_energy(
+    mqtt_client, prefix: str, client: Client, device, device_id: str, now=None, cost_divisor: float = 1.0
+) -> None:
     """Consumption (kWh) and costs: day, current month, rolling 12 months, previous month.
-    Costs are computed by the cloud with the tariff entered in the Panasonic app (not measured)."""
+    Costs are computed by the cloud with the tariff entered in the Panasonic app (not measured),
+    then divided by `cost_divisor`. The tariff topics are published as Panasonic gives them."""
     now = now or dt.datetime.now()
     base = f"{prefix}/{device_id}"
     periods = (
@@ -706,13 +743,13 @@ async def publish_energy(mqtt_client, prefix: str, client: Client, device, devic
             continue
         if not report or not report.history:
             continue
-        summary = summarize_buckets(report.history)
+        summary = summarize_buckets(report.history, cost_divisor)
         for key, value in summary.items():
             mqtt_client.publish(f"{base}/{topic}/{key}", str(value), retain=True)
         log.info("Published %s for %s -> %s", topic, device_id, summary)
         if kind is DateType.YEAR:
             months = [
-                {"month": b.data_time, **summarize_buckets([b])}
+                {"month": b.data_time, **summarize_buckets([b], cost_divisor)}
                 for b in report.history
                 if not b.is_future
             ]
@@ -720,7 +757,7 @@ async def publish_energy(mqtt_client, prefix: str, client: Client, device, devic
             wanted = previous_month(now)
             last = [b for b in report.history if b.data_time == wanted]
             if last:
-                for key, value in summarize_buckets(last).items():
+                for key, value in summarize_buckets(last, cost_divisor).items():
                     mqtt_client.publish(f"{base}/energy_previous_month/{key}", str(value), retain=True)
         rate = report.electric_rate
         if rate and not tariff_done:
@@ -728,6 +765,80 @@ async def publish_energy(mqtt_client, prefix: str, client: Client, device, devic
             for key, value in (("currency", rate.currency), ("weekday", rate.weekday_base_rate), ("weekend", rate.weekend_base_rate)):
                 if value is not None:
                     mqtt_client.publish(f"{base}/energy_tariff/{key}", str(value), retain=True)
+
+
+HOUR_PUBLISH_MINUTE = 5  # wait a few minutes after the full hour: the cloud has closed the hour
+
+
+def previous_hour_label(now: dt.datetime) -> str:
+    """Label of the hour that just ended, as the cloud writes it in `dataTime` ("YYYYMMDD HH")."""
+    return (now.replace(minute=0, second=0, microsecond=0) - dt.timedelta(hours=1)).strftime("%Y%m%d %H")
+
+
+def hour_due(cfg: "Config", now: dt.datetime, last_label: str | None) -> bool:
+    """True once per hour, a few minutes after the full hour, if that hour is not published yet."""
+    return cfg.hourly_energy and now.minute >= HOUR_PUBLISH_MINUTE and previous_hour_label(now) != last_label
+
+
+def load_last_hours(path: str) -> dict:
+    """Last hour published for each device ({device_id: "YYYYMMDD HH"}); empty if unreadable."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def save_last_hours(path: str, hours: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(hours, f)
+    except OSError as err:
+        log.warning("Cannot save the last published hour (%s): %s", path, err)
+
+
+async def publish_last_hour(
+    mqtt_client, prefix: str, client: Client, device, device_id: str, now=None, cost_divisor: float = 1.0
+) -> str | None:
+    """Consumption (kWh) and cost of the hour that just ended, heating / tank / cooling apart,
+    on `<prefix>/<id>/energy_hour/*`. Returns the label of the published hour, or None when the
+    cloud has no real data for it yet (the caller tries again at the next reading).
+    The topics are NOT retained: a retained value replayed to Gladys after a restart of the broker
+    or of Gladys would be recorded a second time, with the wrong time."""
+    now = now or dt.datetime.now()
+    label = previous_hour_label(now)
+    date = label.split(" ")[0]
+    try:
+        report = await client.get_device_consumption_report(device.long_id, DateType.DAY, date)
+    except (AuthenticationError, AgreementNotAcceptedError):
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("Unable to get the consumption of the last hour")
+        return None
+    bucket = next(
+        (b for b in (report.history if report else []) if (b.data_time or "").strip() == label and not b.is_future),
+        None,
+    )
+    if bucket is None:
+        log.info("No data yet for the hour %s: nothing published", label)
+        return None
+    base = f"{prefix}/{device_id}/energy_hour"
+    kwh = {"heat": bucket.heat_consumption or 0, "cool": bucket.cool_consumption or 0, "tank": bucket.tank_consumption or 0}
+    costs = {"heat": bucket.heat_cost or 0, "cool": bucket.cool_cost or 0, "tank": bucket.tank_cost or 0}
+    decimals = cost_decimals(cost_divisor)
+    values = {kind: round(float(v), 3) for kind, v in kwh.items()}
+    values["total"] = round(float(sum(kwh.values())), 3)
+    for kind, v in costs.items():
+        values[f"{kind}_cost"] = round(v / cost_divisor, decimals)
+    values["total_cost"] = round(sum(costs.values()) / cost_divisor, decimals)
+    for key, value in values.items():
+        mqtt_client.publish(f"{base}/{key}", str(value), retain=False)
+    hour = int(label.split(" ")[1])
+    mqtt_client.publish(f"{base}/period", f"{date[:4]}-{date[4:6]}-{date[6:]} {hour:02d}:00-{(hour + 1) % 24:02d}:00", retain=False)
+    log.info("Published energy_hour %s for %s -> %s", label, device_id, values)
+    return label
 
 
 async def publish_hourly_extras(mqtt_client, prefix: str, device, device_id: str) -> None:
@@ -810,6 +921,7 @@ class Bridge:
         self.token_failures = 0
         self.raw_logged = False
         self.last_extras: float | None = None  # time.monotonic() of the last hourly publication
+        self.last_hours: dict = load_last_hours(cfg.hour_state_file)  # device id -> last full hour published
 
     # ---- MQTT reception (called from the paho thread) ----
     def on_connect(self, client, userdata, flags, rc):
@@ -1215,9 +1327,20 @@ class Bridge:
                         published = True
 
                         if self.extras_due():
-                            await publish_energy(self.mqtt, self.cfg.prefix, self.client, device, info.device_id)
+                            await publish_energy(
+                                self.mqtt, self.cfg.prefix, self.client, device, info.device_id,
+                                cost_divisor=self.cfg.cost_divisor,
+                            )
                             await publish_hourly_extras(self.mqtt, self.cfg.prefix, device, info.device_id)
                             self.last_extras = time.monotonic()
+                        if hour_due(self.cfg, dt.datetime.now(), self.last_hours.get(info.device_id)):
+                            done = await publish_last_hour(
+                                self.mqtt, self.cfg.prefix, self.client, device, info.device_id,
+                                cost_divisor=self.cfg.cost_divisor,
+                            )
+                            if done:
+                                self.last_hours[info.device_id] = done
+                                save_last_hours(self.cfg.hour_state_file, self.last_hours)
                 if published:
                     self.token_failures = 0
                     self.backoff.reset()

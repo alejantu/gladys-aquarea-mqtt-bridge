@@ -58,6 +58,8 @@ All settings are environment variables (see `.env.example`).
 | `MQTT_TOPIC_PREFIX` | `aquarea` | Root of the published topics |
 | `POLL_INTERVAL_SECONDS` | `60` | Reading period |
 | `AQUAREA_LANGUAGE` | `en` | Language of texts shown in dashboards (`en` or `fr`) |
+| `AQUAREA_COST_DIVISOR` | `1` | Number the published costs are divided by. The costs are in the unit of the tariff typed in the Panasonic app: with a tariff in cents, use `100` to get francs / euros (4 decimals kept). The tariff topics are not converted |
+| `AQUAREA_HOURLY_ENERGY` | `true` | Publishes the consumption and cost of the last completed hour (`energy_hour/…`). `false` to disable. The last hour published is kept in `AQUAREA_HOUR_STATE_FILE` (`/data/last_hour`) so that a restart never publishes it twice |
 | `AQUAREA_CONTROL_ENABLED` | `false` | `true` to really send commands |
 | `AQUAREA_CONTROL_ALLOWED` | all six | Comma-separated list of commands you allow |
 | `AQUAREA_HEAT_SETPOINT_MIN`, `_MAX` | unset | Heating setpoint range. **Required** to control the heating setpoint |
@@ -88,7 +90,7 @@ Binary values are published as `1` / `0`. Read-only flags also exist as "Yes / N
 
 ### Topics
 
-All topics are under `aquarea/<device id>/` (retained). Unit: °C unless stated.
+All topics are under `aquarea/<device id>/` (retained, except `energy_hour/…`). Unit: °C unless stated.
 
 | Topic | Meaning | Writable from Gladys |
 |---|---|---|
@@ -102,8 +104,9 @@ All topics are under `aquarea/<device id>/` (retained). Unit: °C unless stated.
 | `quiet_mode`, `powerful_minutes` | Quiet mode level, turbo duration | – |
 | `holiday_mode`, `tank_forced`, `heater_forced`, `defrost` (+ `*_text`) | Special states | – |
 | `error_active` (+ `error_active_text`), `error_code`, `error_message`, `error_since`, `error_summary` | Error, in one line in `error_summary` | – |
-| `energy_day/…`, `energy_month/…`, `energy_12_months/…`, `energy_previous_month/…` | `heat`, `cool`, `tank`, `total` (kWh) and `total_cost` (cents) | – |
+| `energy_day/…`, `energy_month/…`, `energy_12_months/…`, `energy_previous_month/…` | `heat`, `cool`, `tank`, `total` (kWh) and `total_cost` (unit of your Panasonic tariff, cents if you typed cents; see `AQUAREA_COST_DIVISOR`) | – |
 | `energy_monthly`, `energy_tariff/…` | Monthly detail (JSON), tariff entered in the Panasonic app | – |
+| `energy_hour/…` | Last **completed** hour: `heat`, `cool`, `tank`, `total` (kWh) and `heat_cost`, `cool_cost`, `tank_cost`, `total_cost` (divided by `AQUAREA_COST_DIVISOR`), `period` (text, e.g. `2026-12-12 03:00-04:00`). Published about 5 minutes after each full hour, **not retained** (a retained value would be recorded again by Gladys after a restart). In Gladys the value of the hour 03:00-04:00 is stored at about 04:05: a chart grouped by hour with the **sum** function shows it in the 04:00 bar | – |
 | `last_command` | Result of the last command (JSON) | – |
 | `configuration`, `weekly_timer`, `raw`, `state` | Diagnostics (JSON) | – |
 | `bridge/status`, `bridge/state` | Bridge connection state | – |

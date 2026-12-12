@@ -580,6 +580,21 @@ def test_config_ip_family_from_env(monkeypatch):
     assert app.Config.from_env().ip_family == "prefer6"
 
 
+def test_config_cost_divisor_from_env(monkeypatch):
+    monkeypatch.delenv("AQUAREA_COST_DIVISOR", raising=False)
+    assert app.Config.from_env().cost_divisor == 1.0
+    monkeypatch.setenv("AQUAREA_COST_DIVISOR", "100")
+    assert app.Config.from_env().cost_divisor == 100.0
+    monkeypatch.setenv("AQUAREA_COST_DIVISOR", " 0,5 ")
+    assert app.Config.from_env().cost_divisor == 0.5
+    monkeypatch.setenv("AQUAREA_COST_DIVISOR", "")
+    assert app.Config.from_env().cost_divisor == 1.0
+    for bad in ("0", "-100", "abc", "nan", "inf"):
+        monkeypatch.setenv("AQUAREA_COST_DIVISOR", bad)
+        with pytest.raises(ValueError, match="AQUAREA_COST_DIVISOR"):
+            app.Config.from_env()
+
+
 def test_connector_family_prefer6():
     import socket
 
@@ -748,6 +763,18 @@ def test_summarize_buckets():
     assert app.summarize_buckets(None)["total"] == 0.0
 
 
+def test_summarize_buckets_cost_divisor():
+    buckets = [bucket(1.0, 0, 0, 14.0), bucket(0.1, 0, 0, 0.01)]
+    assert app.summarize_buckets(buckets)["total_cost"] == 14.01  # default: unchanged
+    assert app.summarize_buckets(buckets, 100)["total_cost"] == 0.1401  # cents -> francs, decimals kept
+    assert app.summarize_buckets(buckets, 100)["total"] == 1.1  # kWh never divided
+
+
+def test_cost_decimals():
+    assert app.cost_decimals(1) == 2 and app.cost_decimals(0.5) == 2
+    assert app.cost_decimals(10) == 3 and app.cost_decimals(100) == 4 and app.cost_decimals(1000) == 5
+
+
 def test_previous_month():
     assert app.previous_month(dt.datetime(2026, 11, 15)) == "202610"
     assert app.previous_month(dt.datetime(2026, 1, 3)) == "202512"
@@ -787,6 +814,19 @@ def test_publish_energy_topics():
     months = json.loads(mq.last("/energy_monthly"))
     assert [m["month"] for m in months] == ["202610", "202611"]  # the future month is dropped
     assert mq.last("/energy_tariff/currency") == "CHF" and mq.last("/energy_tariff/weekday") == "0.25"
+
+
+def test_publish_energy_cost_divisor_applies_to_all_cost_topics():
+    mq, client = FakeMqtt(), EnergyClient()
+    run(app.publish_energy(mq, "aquarea", client, FakeDevice(FakeClient()), "DEV1",
+                           now=dt.datetime(2026, 11, 15, 10, 0), cost_divisor=100))
+    assert mq.last("/energy_day/total_cost") == "0.0001"  # 0.0075 cent -> 0.000075 franc, 4 decimals
+    assert mq.last("/energy_month/total_cost") == "0.015" and mq.last("/energy_12_months/total_cost") == "0.3175"
+    assert mq.last("/energy_previous_month/total_cost") == "0.3"
+    months = json.loads(mq.last("/energy_monthly"))
+    assert [m["total_cost"] for m in months] == [0.3, 0.0175]
+    assert mq.last("/energy_12_months/total") == "127.0"  # kWh untouched
+    assert mq.last("/energy_tariff/weekday") == "0.25"  # tariff published as Panasonic gives it
 
 
 def test_publish_energy_survives_one_period_failing():
@@ -850,8 +890,9 @@ def test_extras_due_first_then_hourly(poll):
 def test_energy_published_on_first_successful_poll_even_after_failures(poll, monkeypatch):
     calls = []
 
-    async def fake_energy(mq, prefix, client, device, device_id, now=None):
+    async def fake_energy(mq, prefix, client, device, device_id, now=None, cost_divisor=1.0):
         calls.append("energie")
+        assert cost_divisor == 1.0  # default option: costs unchanged
 
     async def fake_extras(mq, prefix, device, device_id):
         calls.append("extras")
@@ -1134,3 +1175,117 @@ def test_poll_publishes_error_summary(poll):
     b, client, mq, delays, _ = poll(["ok"])
     run(b.poll_loop())
     assert mq.last("/error_summary") == "No error"
+
+
+# --- 2.2.0: consumption and cost of the last completed hour -------------------------------
+class HourClient:
+    """Cloud answering the DAY report asked for the date of the hour that just ended."""
+
+    def __init__(self, buckets, fail=None):
+        self.buckets, self.fail, self.calls = buckets, fail, []
+
+    async def get_device_consumption_report(self, long_id, kind, date):
+        self.calls.append((long_id, kind, date))
+        if self.fail:
+            raise self.fail
+        return ConsumptionReport.from_dict({"historyDataList": self.buckets})
+
+
+def hour_bucket(when, heat=0.0, tank=0.0, heat_cost=0.0, tank_cost=0.0, future=False):
+    d = {"heatConsumption": heat, "coolConsumption": 0, "tankConsumption": tank,
+         "heatCost": heat_cost, "coolCost": 0, "tankCost": tank_cost, "dataTime": when}
+    if not future:
+        d["outdoorTemp"] = 3
+    return d
+
+
+def test_previous_hour_label():
+    assert app.previous_hour_label(dt.datetime(2026, 12, 12, 4, 7)) == "20261212 03"
+    assert app.previous_hour_label(dt.datetime(2026, 12, 12, 0, 24)) == "20261211 23"  # midnight: previous day
+    assert app.previous_hour_label(dt.datetime(2027, 1, 1, 0, 5)) == "20261231 23"
+
+
+def test_hour_due():
+    cfg = app.Config(username="u", password="p")
+    now = dt.datetime(2026, 12, 12, 4, 7)
+    assert app.hour_due(cfg, now, None) is True
+    assert app.hour_due(cfg, now, "20261212 02") is True
+    assert app.hour_due(cfg, now, "20261212 03") is False  # already published
+    assert app.hour_due(cfg, dt.datetime(2026, 12, 12, 4, 4), None) is False  # wait a few minutes
+    off = app.Config(username="u", password="p", hourly_energy=False)
+    assert app.hour_due(off, now, None) is False
+
+
+def test_publish_last_hour_topics():
+    mq = FakeMqtt()
+    client = HourClient([hour_bucket("20261212 02", 0.1), hour_bucket("20261212 03", 0.25, 0.75, 5.0, 15.0)])
+    label = run(app.publish_last_hour(mq, "aquarea", client, FakeDevice(FakeClient()), "DEV1",
+                                      now=dt.datetime(2026, 12, 12, 4, 7)))
+    assert label == "20261212 03"
+    assert client.calls == [("DEV1", DateType.DAY, "20261212")]
+    assert mq.last("/energy_hour/heat") == "0.25" and mq.last("/energy_hour/tank") == "0.75"
+    assert mq.last("/energy_hour/total") == "1.0" and mq.last("/energy_hour/cool") == "0.0"
+    assert mq.last("/energy_hour/heat_cost") == "5.0" and mq.last("/energy_hour/tank_cost") == "15.0"
+    assert mq.last("/energy_hour/total_cost") == "20.0"
+    assert mq.last("/energy_hour/period") == "2026-12-12 03:00-04:00"
+    assert all(t.startswith("aquarea/DEV1/energy_hour/") for t, _, _ in mq.sent)
+    assert all(retain is False for _, _, retain in mq.sent)  # never retained
+
+
+def test_publish_last_hour_cost_divisor_and_precision():
+    mq = FakeMqtt()
+    client = HourClient([hour_bucket("20261212 03", 0.0123, 0.5, 1.25, 3.5)])
+    run(app.publish_last_hour(mq, "aquarea", client, FakeDevice(FakeClient()), "DEV1",
+                              now=dt.datetime(2026, 12, 12, 4, 7), cost_divisor=100))
+    assert mq.last("/energy_hour/heat") == "0.012"  # kWh: 3 decimals, never divided
+    assert mq.last("/energy_hour/heat_cost") == "0.0125" and mq.last("/energy_hour/tank_cost") == "0.035"
+    assert mq.last("/energy_hour/total_cost") == "0.0475"
+
+
+def test_publish_last_hour_midnight_asks_for_the_previous_day():
+    mq = FakeMqtt()
+    client = HourClient([hour_bucket("20261211 23", 0.5, 0, 2.0, 0)])
+    label = run(app.publish_last_hour(mq, "aquarea", client, FakeDevice(FakeClient()), "DEV1",
+                                      now=dt.datetime(2026, 12, 12, 0, 8)))
+    assert label == "20261211 23" and client.calls[0][2] == "20261211"
+    assert mq.last("/energy_hour/period") == "2026-12-11 23:00-00:00"
+
+
+def test_publish_last_hour_nothing_without_real_data():
+    now = dt.datetime(2026, 12, 12, 4, 7)
+    for buckets in ([], [hour_bucket("20261212 02", 1)], [hour_bucket("20261212 03", future=True)]):
+        mq = FakeMqtt()
+        label = run(app.publish_last_hour(mq, "aquarea", HourClient(buckets), FakeDevice(FakeClient()), "DEV1", now=now))
+        assert label is None and mq.sent == []  # tried again at the next reading
+
+
+def test_publish_last_hour_cloud_error_is_not_fatal_but_login_errors_are_raised():
+    now = dt.datetime(2026, 12, 12, 4, 7)
+    mq = FakeMqtt()
+    assert run(app.publish_last_hour(mq, "aquarea", HourClient([], fail=RuntimeError("boom")),
+                                     FakeDevice(FakeClient()), "DEV1", now=now)) is None
+    with pytest.raises(AuthenticationError):
+        run(app.publish_last_hour(mq, "aquarea", HourClient([], fail=AuthenticationError(None, "x")),
+                                  FakeDevice(FakeClient()), "DEV1", now=now))
+
+
+def test_last_hours_file_round_trip(tmp_path):
+    path = str(tmp_path / "sub" / "last_hour")
+    assert app.load_last_hours(path) == {}  # missing file
+    app.save_last_hours(path, {"DEV1": "20261212 03"})
+    assert app.load_last_hours(path) == {"DEV1": "20261212 03"}
+    (tmp_path / "sub" / "last_hour").write_text("not json")
+    assert app.load_last_hours(path) == {}  # corrupted file: start again, never crash
+    (tmp_path / "sub" / "last_hour").write_text('["a"]')
+    assert app.load_last_hours(path) == {}
+
+
+def test_config_hourly_energy_from_env(monkeypatch):
+    monkeypatch.delenv("AQUAREA_HOURLY_ENERGY", raising=False)
+    monkeypatch.delenv("AQUAREA_HOUR_STATE_FILE", raising=False)
+    cfg = app.Config.from_env()
+    assert cfg.hourly_energy is True and cfg.hour_state_file == "/data/last_hour"
+    monkeypatch.setenv("AQUAREA_HOURLY_ENERGY", "false")
+    monkeypatch.setenv("AQUAREA_HOUR_STATE_FILE", "/tmp/x")
+    cfg = app.Config.from_env()
+    assert cfg.hourly_energy is False and cfg.hour_state_file == "/tmp/x"
