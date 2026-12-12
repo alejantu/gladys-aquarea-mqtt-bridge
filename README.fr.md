@@ -10,7 +10,7 @@ Le pont interroge le cloud Aquarea Smart Cloud, publie l'état de la pompe à ch
 
 ## Ce que vous obtenez
 
-![Tableau de bord Gladys avec les cartes de la pompe à chaleur](docs/images/gladys-dashboard.png)
+![Tableau de bord Gladys avec les widgets de la pompe à chaleur](docs/images/gladys-dashboard.png)
 
 *Un tableau de bord Gladys construit à partir des topics du pont (les libellés sont ceux que vous donnez à vos fonctionnalités).*
 

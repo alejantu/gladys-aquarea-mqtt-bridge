@@ -10,7 +10,7 @@ The bridge polls the Aquarea Smart Cloud, publishes the heat pump state on MQTT 
 
 ## What you get
 
-![Gladys dashboard showing the heat pump cards](docs/images/gladys-dashboard.png)
+![Gladys dashboard showing the heat pump widgets](docs/images/gladys-dashboard.png)
 
 *A Gladys dashboard built from the bridge's topics (labels are in French here: you name the features yourself).*
 
